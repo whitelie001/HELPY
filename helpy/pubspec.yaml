@@ -16,6 +16,8 @@ dependencies:
   google_mlkit_pose_detection: ^0.9.0
   # 카메라 스트림
   camera: ^0.10.5+9
+  # 한국어 음성 피드백 (TTS)
+  flutter_tts: ^3.8.5
 
 dev_dependencies:
   flutter_test:
