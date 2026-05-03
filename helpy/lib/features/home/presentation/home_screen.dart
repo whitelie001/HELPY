@@ -2,9 +2,9 @@ import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 
 import '../../workout/domain/pose_analyzer.dart';
-import '../../workout/presentation/live_analysis_screen.dart';
+import '../../workout/presentation/workout_setup_screen.dart';
 
-/// 프로토타입 홈 — 종목 선택 후 실시간 분석 화면 진입.
+/// 프로토타입 홈 — 종목 선택 후 운동 설정 → 카메라 세팅 → 실시간 분석.
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key, required this.cameras});
 
@@ -49,7 +49,8 @@ class HomeScreen extends StatelessWidget {
   void _start(BuildContext context, ExerciseType e) {
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => LiveAnalysisScreen(cameras: cameras, exercise: e),
+        builder: (_) =>
+            WorkoutSetupScreen(cameras: cameras, exercise: e),
       ),
     );
   }

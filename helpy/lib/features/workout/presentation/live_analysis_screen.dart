@@ -4,21 +4,25 @@ import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
 import '../../../services/pose_service.dart';
 import '../../../services/tts_service.dart';
+import '../data/workout_model.dart';
 import '../domain/pose_analyzer.dart';
+import '../domain/workout_session.dart';
 import 'skeleton_painter.dart';
+import 'workout_report_screen.dart';
 
-/// 실시간 자세 분석 화면 — 프로토타입 메인 무대.
+/// 카메라 + 포즈 + 세션 통합 분석 화면.
 ///
-/// 카메라 스트림 → PoseService → PoseAnalyzer → 화면(스켈레톤+카운트) + TTS
+/// 흐름: WorkoutConfig를 받아 PoseAnalyzer + WorkoutSession을 동시에 가동.
+/// 세트 완료 → 자동 휴식 → 다음 세트, 마지막 세트 종료 → ReportScreen 이동.
 class LiveAnalysisScreen extends StatefulWidget {
   const LiveAnalysisScreen({
     super.key,
     required this.cameras,
-    this.exercise = ExerciseType.squat,
+    required this.config,
   });
 
   final List<CameraDescription> cameras;
-  final ExerciseType exercise;
+  final WorkoutConfig config;
 
   @override
   State<LiveAnalysisScreen> createState() => _LiveAnalysisScreenState();
@@ -29,9 +33,12 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
   late final PoseService _poseService;
   late final TtsService _tts;
   late final PoseAnalyzer _analyzer;
+  late final WorkoutSession _session;
 
   AnalysisFrame? _latest;
+  SessionState? _sessionState;
   String? _error;
+  bool _navigatedToReport = false;
 
   @override
   void initState() {
@@ -41,11 +48,21 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
     _analyzer = PoseAnalyzer(
       poseService: _poseService,
       tts: _tts,
-      exercise: widget.exercise,
+      exercise: widget.config.exercise,
     );
+    _session = WorkoutSession(config: widget.config, tts: _tts);
+
     _analyzer.frames.listen((f) {
-      if (mounted) setState(() => _latest = f);
+      if (!mounted) return;
+      setState(() => _latest = f);
+      _session.recordFrame(
+        reps: f.totalAttempts,
+        validReps: f.reps,
+        accuracy: f.accuracyAvg,
+      );
     });
+    _session.states.listen(_onSessionState);
+
     _analyzer.start();
     _initCamera();
   }
@@ -63,7 +80,7 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
       back,
       ResolutionPreset.medium,
       enableAudio: false,
-      imageFormatGroup: ImageFormatGroup.nv21,
+      imageFormatGroup: PoseService.preferredImageFormatGroup,
     );
     try {
       await controller.initialize();
@@ -71,6 +88,7 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
       await controller.startImageStream(_onCameraImage);
       if (!mounted) return;
       setState(() => _camera = controller);
+      _session.start();
     } catch (e) {
       setState(() => _error = '카메라 초기화 실패: $e');
     }
@@ -81,6 +99,19 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
     if (cam == null) return;
     final rotation = _rotationFor(cam.description.sensorOrientation);
     _poseService.processFrame(image, rotation: rotation);
+  }
+
+  void _onSessionState(SessionState s) {
+    if (!mounted) return;
+    setState(() => _sessionState = s);
+    if (s.isCompleted && s.result != null && !_navigatedToReport) {
+      _navigatedToReport = true;
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(
+          builder: (_) => WorkoutReportScreen(result: s.result!),
+        ),
+      );
+    }
   }
 
   InputImageRotation _rotationFor(int sensorOrientation) {
@@ -100,6 +131,7 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
   void dispose() {
     _camera?.stopImageStream();
     _camera?.dispose();
+    _session.dispose();
     _analyzer.dispose();
     _poseService.dispose();
     _tts.dispose();
@@ -113,7 +145,7 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
-        title: Text(_titleFor(widget.exercise),
+        title: Text(_titleFor(widget.config.exercise),
             style: const TextStyle(color: Colors.white)),
         iconTheme: const IconThemeData(color: Colors.white),
       ),
@@ -156,10 +188,16 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
           ),
         ),
         Positioned(
+          top: kToolbarHeight + 24,
+          left: 16,
+          right: 16,
+          child: _SessionBanner(state: _sessionState, config: widget.config),
+        ),
+        Positioned(
           left: 16,
           right: 16,
           bottom: 32,
-          child: _StatsCard(frame: _latest),
+          child: _StatsCard(frame: _latest, sessionState: _sessionState),
         ),
       ],
     );
@@ -177,13 +215,46 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
   }
 }
 
-class _StatsCard extends StatelessWidget {
-  const _StatsCard({this.frame});
-  final AnalysisFrame? frame;
+class _SessionBanner extends StatelessWidget {
+  const _SessionBanner({required this.state, required this.config});
+  final SessionState? state;
+  final WorkoutConfig config;
 
   @override
   Widget build(BuildContext context) {
-    final reps = frame?.reps ?? 0;
+    final s = state;
+    final text = switch (s?.phase) {
+      SessionPhase.resting =>
+        '휴식 ${s!.restRemaining.inSeconds}초 — 다음 ${s.currentSet + 1}세트 준비',
+      SessionPhase.completed => '운동 완료',
+      _ => '${s?.currentSet ?? 1} / ${config.sets} 세트',
+    };
+    final isResting = s?.isResting == true;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      decoration: BoxDecoration(
+        color: (isResting ? Colors.orange : Colors.green).withOpacity(0.85),
+        borderRadius: BorderRadius.circular(24),
+      ),
+      child: Text(
+        text,
+        textAlign: TextAlign.center,
+        style: const TextStyle(
+            color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+      ),
+    );
+  }
+}
+
+class _StatsCard extends StatelessWidget {
+  const _StatsCard({this.frame, this.sessionState});
+  final AnalysisFrame? frame;
+  final SessionState? sessionState;
+
+  @override
+  Widget build(BuildContext context) {
+    final repsInSet = sessionState?.repsInSet ?? 0;
+    final target = sessionState?.targetReps ?? 0;
     final angle = frame?.angle;
     final phase = frame?.repEvent?.phase.name ?? '-';
     return Container(
@@ -195,7 +266,7 @@ class _StatsCard extends StatelessWidget {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceAround,
         children: [
-          _Stat(label: '횟수', value: '$reps'),
+          _Stat(label: '횟수', value: '$repsInSet / $target'),
           _Stat(
             label: '각도',
             value: angle == null ? '-' : '${angle.toStringAsFixed(0)}°',
@@ -222,7 +293,7 @@ class _Stat extends StatelessWidget {
         Text(value,
             style: const TextStyle(
                 color: Colors.white,
-                fontSize: 24,
+                fontSize: 22,
                 fontWeight: FontWeight.bold)),
       ],
     );

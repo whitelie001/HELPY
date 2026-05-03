@@ -5,18 +5,24 @@ enum RepPhase { top, descending, bottom, ascending }
 class RepEvent {
   const RepEvent({
     required this.count,
+    required this.totalAttempts,
     required this.phase,
     required this.angle,
     required this.valid,
     this.message,
   });
 
+  /// 유효 반복 누적 (최저점 도달한 것만).
   final int count;
+
+  /// 시도 총합 (top→top 사이클 전부, 부분 동작 포함).
+  final int totalAttempts;
+
   final RepPhase phase;
   final double angle;
 
   /// 기준 각도 ±tolerance 안에 들어왔는지 여부.
-  /// false면 "부분 동작" — 카운트하지 않음.
+  /// false면 "부분 동작" — count는 증가하지 않지만 totalAttempts는 증가.
   final bool valid;
 
   /// 음성 피드백용 안내 문구. (예: "더 깊이 앉으세요")
@@ -52,11 +58,13 @@ class RepCounter {
   final double tolerancePercent;
 
   int _count = 0;
+  int _totalAttempts = 0;
   RepPhase _phase = RepPhase.top;
   bool _reachedBottom = false;
   double _lastAngle = double.nan;
 
   int get count => _count;
+  int get totalAttempts => _totalAttempts;
   RepPhase get phase => _phase;
 
   /// 새 각도 측정값 1개를 흘려넣는다. 카운트 변화/단계 전환은 [RepEvent]로 반환.
@@ -104,6 +112,7 @@ class RepCounter {
       case RepPhase.ascending:
         if (isAtTop) {
           _phase = RepPhase.top;
+          _totalAttempts++;
           if (_reachedBottom) {
             _count++;
           } else {
@@ -117,6 +126,7 @@ class RepCounter {
 
     return RepEvent(
       count: _count,
+      totalAttempts: _totalAttempts,
       phase: _phase,
       angle: angle,
       valid: validRep,
@@ -126,6 +136,7 @@ class RepCounter {
 
   void reset() {
     _count = 0;
+    _totalAttempts = 0;
     _phase = RepPhase.top;
     _reachedBottom = false;
     _lastAngle = double.nan;

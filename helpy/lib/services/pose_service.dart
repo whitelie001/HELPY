@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
@@ -11,6 +12,12 @@ import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 /// 결과는 [poseStream]으로 브로드캐스트되며, 화면/분석 레이어가 구독한다.
 ///
 /// 실시간 분석은 기기 내(on-device)에서 수행한다 — 서버 왕복 없음.
+///
+/// ## 플랫폼별 이미지 포맷
+/// - **Android**: NV21 (YUV) — 카메라 컨트롤러를 [ImageFormatGroup.nv21]로 연다.
+///   세 plane(Y, U, V)을 순차 결합해서 ML Kit에 전달.
+/// - **iOS**: BGRA8888 — [ImageFormatGroup.bgra8888]로 연다.
+///   단일 plane이라 그대로 ML Kit에 전달.
 class PoseService {
   PoseService({PoseDetectorOptions? options})
       : _detector = PoseDetector(
@@ -20,6 +27,13 @@ class PoseService {
                 model: PoseDetectionModel.base,
               ),
         );
+
+  /// 호출자가 `CameraController`를 만들 때 사용해야 하는 권장 포맷.
+  /// 안드로이드는 NV21, iOS는 BGRA8888.
+  static ImageFormatGroup get preferredImageFormatGroup {
+    if (Platform.isIOS) return ImageFormatGroup.bgra8888;
+    return ImageFormatGroup.nv21;
+  }
 
   final PoseDetector _detector;
   final StreamController<List<Pose>> _controller =
@@ -57,12 +71,22 @@ class PoseService {
     final format = InputImageFormatValue.fromRawValue(image.format.raw);
     if (format == null) return null;
 
-    final bytes = _concatPlanes(image.planes);
+    // iOS BGRA는 single-plane, Android NV21은 multi-plane → 결합.
+    final Uint8List bytes;
+    final int bytesPerRow;
+    if (Platform.isIOS) {
+      bytes = image.planes.first.bytes;
+      bytesPerRow = image.planes.first.bytesPerRow;
+    } else {
+      bytes = _concatPlanes(image.planes);
+      bytesPerRow = image.planes.first.bytesPerRow;
+    }
+
     final metadata = InputImageMetadata(
       size: Size(image.width.toDouble(), image.height.toDouble()),
       rotation: rotation,
       format: format,
-      bytesPerRow: image.planes.first.bytesPerRow,
+      bytesPerRow: bytesPerRow,
     );
     return InputImage.fromBytes(bytes: bytes, metadata: metadata);
   }
