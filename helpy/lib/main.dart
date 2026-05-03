@@ -1,6 +1,17 @@
+import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 
-void main() {
+import 'features/home/presentation/home_screen.dart';
+
+late List<CameraDescription> _cameras;
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    _cameras = await availableCameras();
+  } catch (_) {
+    _cameras = const [];
+  }
   runApp(const HelpyApp());
 }
 
@@ -11,10 +22,12 @@ class HelpyApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'HELPY',
-      theme: ThemeData(useMaterial3: true),
-      home: const Scaffold(
-        body: Center(child: Text('HELPY')),
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        useMaterial3: true,
+        colorSchemeSeed: Colors.green,
       ),
+      home: HomeScreen(cameras: _cameras),
     );
   }
 }
