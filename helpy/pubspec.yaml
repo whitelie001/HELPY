@@ -18,6 +18,8 @@ dependencies:
   camera: ^0.10.5+9
   # 한국어 음성 피드백 (TTS)
   flutter_tts: ^3.8.5
+  # 권한 처리 (카메라 등)
+  permission_handler: ^11.3.0
 
 dev_dependencies:
   flutter_test:

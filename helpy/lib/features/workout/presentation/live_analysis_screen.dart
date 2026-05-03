@@ -1,7 +1,9 @@
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
+import '../../../services/permission_service.dart';
 import '../../../services/pose_service.dart';
 import '../../../services/tts_service.dart';
 import '../data/workout_model.dart';
@@ -11,18 +13,17 @@ import 'skeleton_painter.dart';
 import 'workout_report_screen.dart';
 
 /// 카메라 + 포즈 + 세션 통합 분석 화면.
-///
-/// 흐름: WorkoutConfig를 받아 PoseAnalyzer + WorkoutSession을 동시에 가동.
-/// 세트 완료 → 자동 휴식 → 다음 세트, 마지막 세트 종료 → ReportScreen 이동.
 class LiveAnalysisScreen extends StatefulWidget {
   const LiveAnalysisScreen({
     super.key,
     required this.cameras,
     required this.config,
+    this.initialLens = CameraLensDirection.back,
   });
 
   final List<CameraDescription> cameras;
   final WorkoutConfig config;
+  final CameraLensDirection initialLens;
 
   @override
   State<LiveAnalysisScreen> createState() => _LiveAnalysisScreenState();
@@ -30,6 +31,7 @@ class LiveAnalysisScreen extends StatefulWidget {
 
 class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
   CameraController? _camera;
+  late CameraLensDirection _lens;
   late final PoseService _poseService;
   late final TtsService _tts;
   late final PoseAnalyzer _analyzer;
@@ -39,10 +41,14 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
   SessionState? _sessionState;
   String? _error;
   bool _navigatedToReport = false;
+  PermissionOutcome? _permissionOutcome;
 
   @override
   void initState() {
     super.initState();
+    SystemChrome.setPreferredOrientations(
+        const [DeviceOrientation.portraitUp]);
+    _lens = widget.initialLens;
     _poseService = PoseService();
     _tts = TtsService();
     _analyzer = PoseAnalyzer(
@@ -64,20 +70,28 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
     _session.states.listen(_onSessionState);
 
     _analyzer.start();
-    _initCamera();
+    _bootstrap();
   }
 
-  Future<void> _initCamera() async {
+  Future<void> _bootstrap() async {
+    final outcome = await PermissionService.requestCamera();
+    setState(() => _permissionOutcome = outcome);
+    if (outcome != PermissionOutcome.granted) return;
+    await _initCamera(_lens);
+    if (_camera != null) _session.start();
+  }
+
+  Future<void> _initCamera(CameraLensDirection lens) async {
     if (widget.cameras.isEmpty) {
       setState(() => _error = '사용 가능한 카메라가 없습니다.');
       return;
     }
-    final back = widget.cameras.firstWhere(
-      (c) => c.lensDirection == CameraLensDirection.back,
+    final desc = widget.cameras.firstWhere(
+      (c) => c.lensDirection == lens,
       orElse: () => widget.cameras.first,
     );
     final controller = CameraController(
-      back,
+      desc,
       ResolutionPreset.medium,
       enableAudio: false,
       imageFormatGroup: PoseService.preferredImageFormatGroup,
@@ -87,11 +101,24 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
       await _tts.init();
       await controller.startImageStream(_onCameraImage);
       if (!mounted) return;
-      setState(() => _camera = controller);
-      _session.start();
+      setState(() {
+        _camera = controller;
+        _lens = lens;
+      });
     } catch (e) {
       setState(() => _error = '카메라 초기화 실패: $e');
     }
+  }
+
+  Future<void> _toggleCamera() async {
+    final next = _lens == CameraLensDirection.back
+        ? CameraLensDirection.front
+        : CameraLensDirection.back;
+    final old = _camera;
+    setState(() => _camera = null);
+    await old?.stopImageStream();
+    await old?.dispose();
+    await _initCamera(next);
   }
 
   void _onCameraImage(CameraImage image) {
@@ -129,6 +156,7 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
 
   @override
   void dispose() {
+    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     _camera?.stopImageStream();
     _camera?.dispose();
     _session.dispose();
@@ -148,6 +176,14 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
         title: Text(_titleFor(widget.config.exercise),
             style: const TextStyle(color: Colors.white)),
         iconTheme: const IconThemeData(color: Colors.white),
+        actions: [
+          if (_camera != null)
+            IconButton(
+              icon: const Icon(Icons.cameraswitch),
+              tooltip: '카메라 전환',
+              onPressed: _toggleCamera,
+            ),
+        ],
       ),
       extendBodyBehindAppBar: true,
       body: _buildBody(),
@@ -155,6 +191,13 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
   }
 
   Widget _buildBody() {
+    if (_permissionOutcome != null &&
+        _permissionOutcome != PermissionOutcome.granted) {
+      return _PermissionDeniedView(
+        outcome: _permissionOutcome!,
+        onRetry: _bootstrap,
+      );
+    }
     if (_error != null) {
       return Center(
         child: Padding(
@@ -183,8 +226,7 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
           painter: SkeletonPainter(
             pose: _latest?.pose,
             imageSize: imgSize,
-            mirror:
-                cam.description.lensDirection == CameraLensDirection.front,
+            mirror: _lens == CameraLensDirection.front,
           ),
         ),
         Positioned(
@@ -296,6 +338,55 @@ class _Stat extends StatelessWidget {
                 fontSize: 22,
                 fontWeight: FontWeight.bold)),
       ],
+    );
+  }
+}
+
+class _PermissionDeniedView extends StatelessWidget {
+  const _PermissionDeniedView({
+    required this.outcome,
+    required this.onRetry,
+  });
+  final PermissionOutcome outcome;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final permanently = outcome == PermissionOutcome.permanentlyDenied;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.videocam_off,
+                size: 80, color: Colors.white70),
+            const SizedBox(height: 16),
+            const Text(
+              '카메라 권한이 필요해요',
+              style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              permanently
+                  ? '설정에서 카메라 권한을 허용해주세요.'
+                  : '자세 분석을 위해 카메라 사용을 허용해주세요.',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white70),
+            ),
+            const SizedBox(height: 24),
+            FilledButton(
+              onPressed: permanently
+                  ? PermissionService.openSettings
+                  : onRetry,
+              child: Text(permanently ? '설정 열기' : '권한 다시 요청'),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

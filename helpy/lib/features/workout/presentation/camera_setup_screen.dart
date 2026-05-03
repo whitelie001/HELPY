@@ -2,21 +2,20 @@ import 'dart:async';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
+import '../../../services/permission_service.dart';
 import '../../../services/pose_service.dart';
 import '../../../services/tts_service.dart';
 import '../data/workout_model.dart';
 import 'live_analysis_screen.dart';
 import 'skeleton_painter.dart';
 
-/// 분석 시작 전 — 전신 감지 가이드 + 거리 안내 + 자동 카운트다운.
+/// 분석 시작 전 — 권한 → 전신 감지 가이드 → 거리 안내 → 자동 카운트다운.
 ///
-/// 구체적으로:
-/// - 어깨/엉덩이/무릎/발목이 모두 likelihood 임계 이상으로 감지되면 "전신 OK"
-/// - 추가로 신체 박스가 화면 세로의 60% 이상을 차지하는지 거리 가이드
-/// - 조건이 [_holdFrames]프레임 연속 만족하면 3·2·1 카운트다운 후
-///   LiveAnalysisScreen으로 자동 이동
+/// 조건이 [_holdFrames]프레임 연속 만족하면 3·2·1 카운트다운 후
+/// [LiveAnalysisScreen]으로 자동 이동. 하단 "건너뛰기"로 강제 시작 가능.
 class CameraSetupScreen extends StatefulWidget {
   const CameraSetupScreen({
     super.key,
@@ -32,41 +31,52 @@ class CameraSetupScreen extends StatefulWidget {
 }
 
 class _CameraSetupScreenState extends State<CameraSetupScreen> {
-  static const _holdFrames = 8; // 약 0.5~1초 (프레임 속도에 따라)
+  static const _holdFrames = 8;
   static const _minLikelihood = 0.5;
   static const _minBodyHeightRatio = 0.55;
 
   CameraController? _camera;
+  CameraLensDirection _lens = CameraLensDirection.back;
   late final PoseService _poseService;
   late final TtsService _tts;
 
   Pose? _latestPose;
-  String _guide = '카메라를 켜는 중…';
+  String _guide = '카메라를 준비하는 중…';
   int _stableCount = 0;
   int? _countdown;
   Timer? _countdownTimer;
   bool _navigated = false;
+  PermissionOutcome? _permissionOutcome;
 
   @override
   void initState() {
     super.initState();
+    SystemChrome.setPreferredOrientations(
+        const [DeviceOrientation.portraitUp]);
     _poseService = PoseService();
     _tts = TtsService();
     _poseService.poseStream.listen(_onPoses);
-    _initCamera();
+    _bootstrap();
   }
 
-  Future<void> _initCamera() async {
+  Future<void> _bootstrap() async {
+    final outcome = await PermissionService.requestCamera();
+    setState(() => _permissionOutcome = outcome);
+    if (outcome != PermissionOutcome.granted) return;
+    await _initCamera(_lens);
+  }
+
+  Future<void> _initCamera(CameraLensDirection lens) async {
     if (widget.cameras.isEmpty) {
       setState(() => _guide = '사용 가능한 카메라가 없습니다.');
       return;
     }
-    final back = widget.cameras.firstWhere(
-      (c) => c.lensDirection == CameraLensDirection.back,
+    final desc = widget.cameras.firstWhere(
+      (c) => c.lensDirection == lens,
       orElse: () => widget.cameras.first,
     );
     final controller = CameraController(
-      back,
+      desc,
       ResolutionPreset.medium,
       enableAudio: false,
       imageFormatGroup: PoseService.preferredImageFormatGroup,
@@ -83,11 +93,26 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
       if (!mounted) return;
       setState(() {
         _camera = controller;
+        _lens = lens;
         _guide = '전신이 화면 안에 들어오게 서주세요';
       });
     } catch (e) {
       setState(() => _guide = '카메라 초기화 실패: $e');
     }
+  }
+
+  Future<void> _toggleCamera() async {
+    final next = _lens == CameraLensDirection.back
+        ? CameraLensDirection.front
+        : CameraLensDirection.back;
+    final old = _camera;
+    setState(() {
+      _camera = null;
+      _stableCount = 0;
+    });
+    await old?.stopImageStream();
+    await old?.dispose();
+    await _initCamera(next);
   }
 
   InputImageRotation _rotationFor(int sensorOrientation) {
@@ -113,7 +138,7 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
     setState(() => _latestPose = pose);
 
     final lm = pose.landmarks;
-    final required = const [
+    const required = [
       PoseLandmarkType.leftShoulder,
       PoseLandmarkType.rightShoulder,
       PoseLandmarkType.leftHip,
@@ -131,10 +156,9 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
       }
     }
 
-    // 거리 — 머리~발목 박스 높이가 이미지 높이 대비 충분한가
     final cam = _camera;
     if (cam == null) return;
-    final imgHeight = cam.value.previewSize?.width ?? 1280; // 가로/세로 swap
+    final imgHeight = cam.value.previewSize?.width ?? 1280;
     final ys = lm.values.map((e) => e.y).toList();
     final bodyHeight = ys.reduce((a, b) => a > b ? a : b) -
         ys.reduce((a, b) => a < b ? a : b);
@@ -178,16 +202,17 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
     });
   }
 
-  void _navigateToAnalysis() {
+  Future<void> _navigateToAnalysis() async {
     if (_navigated) return;
     _navigated = true;
-    final cam = _camera;
-    cam?.stopImageStream();
+    await _camera?.stopImageStream();
+    if (!mounted) return;
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(
         builder: (_) => LiveAnalysisScreen(
           cameras: widget.cameras,
           config: widget.config,
+          initialLens: _lens,
         ),
       ),
     );
@@ -195,6 +220,7 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
 
   @override
   void dispose() {
+    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     _countdownTimer?.cancel();
     _camera?.stopImageStream();
     _camera?.dispose();
@@ -213,6 +239,14 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
         title: const Text('카메라 세팅',
             style: TextStyle(color: Colors.white)),
         iconTheme: const IconThemeData(color: Colors.white),
+        actions: [
+          if (_camera != null)
+            IconButton(
+              icon: const Icon(Icons.cameraswitch),
+              tooltip: '카메라 전환',
+              onPressed: _toggleCamera,
+            ),
+        ],
       ),
       extendBodyBehindAppBar: true,
       body: _buildBody(),
@@ -220,6 +254,14 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
   }
 
   Widget _buildBody() {
+    if (_permissionOutcome != null &&
+        _permissionOutcome != PermissionOutcome.granted) {
+      return _PermissionDeniedView(
+        outcome: _permissionOutcome!,
+        onRetry: _bootstrap,
+      );
+    }
+
     final cam = _camera;
     if (cam == null || !cam.value.isInitialized) {
       return Center(
@@ -239,8 +281,7 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
           painter: SkeletonPainter(
             pose: _latestPose,
             imageSize: imgSize,
-            mirror:
-                cam.description.lensDirection == CameraLensDirection.front,
+            mirror: _lens == CameraLensDirection.front,
           ),
         ),
         if (_countdown != null)
@@ -255,11 +296,11 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
               ),
             ),
           )
-        else
+        else ...[
           Positioned(
             left: 16,
             right: 16,
-            bottom: 48,
+            bottom: 100,
             child: Container(
               padding: const EdgeInsets.symmetric(
                   horizontal: 16, vertical: 12),
@@ -277,7 +318,73 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
               ),
             ),
           ),
+          Positioned(
+            left: 16,
+            right: 16,
+            bottom: 32,
+            child: TextButton(
+              style: TextButton.styleFrom(
+                backgroundColor: Colors.white24,
+                padding: const EdgeInsets.symmetric(vertical: 14),
+              ),
+              onPressed: _startCountdown,
+              child: const Text(
+                '바로 시작 (가이드 건너뛰기)',
+                style: TextStyle(color: Colors.white, fontSize: 14),
+              ),
+            ),
+          ),
+        ],
       ],
+    );
+  }
+}
+
+class _PermissionDeniedView extends StatelessWidget {
+  const _PermissionDeniedView({
+    required this.outcome,
+    required this.onRetry,
+  });
+  final PermissionOutcome outcome;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final permanently = outcome == PermissionOutcome.permanentlyDenied;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.videocam_off,
+                size: 80, color: Colors.white70),
+            const SizedBox(height: 16),
+            const Text(
+              '카메라 권한이 필요해요',
+              style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              permanently
+                  ? '설정에서 카메라 권한을 허용해주세요.'
+                  : '자세 분석을 위해 카메라 사용을 허용해주세요.',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white70),
+            ),
+            const SizedBox(height: 24),
+            FilledButton(
+              onPressed: permanently
+                  ? PermissionService.openSettings
+                  : onRetry,
+              child: Text(permanently ? '설정 열기' : '권한 다시 요청'),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
