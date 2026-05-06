@@ -1,10 +1,11 @@
 import 'dart:async';
-import 'dart:io' show Platform;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
+
+import 'pose_source.dart';
 
 /// MediaPipe BlazePose 기반 관절 인식 서비스.
 ///
@@ -18,7 +19,7 @@ import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 ///   세 plane(Y, U, V)을 순차 결합해서 ML Kit에 전달.
 /// - **iOS**: BGRA8888 — [ImageFormatGroup.bgra8888]로 연다.
 ///   단일 plane이라 그대로 ML Kit에 전달.
-class PoseService {
+class PoseService implements PoseSource {
   PoseService({PoseDetectorOptions? options})
       : _detector = PoseDetector(
           options: options ??
@@ -31,7 +32,9 @@ class PoseService {
   /// 호출자가 `CameraController`를 만들 때 사용해야 하는 권장 포맷.
   /// 안드로이드는 NV21, iOS는 BGRA8888.
   static ImageFormatGroup get preferredImageFormatGroup {
-    if (Platform.isIOS) return ImageFormatGroup.bgra8888;
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      return ImageFormatGroup.bgra8888;
+    }
     return ImageFormatGroup.nv21;
   }
 
@@ -43,12 +46,14 @@ class PoseService {
   bool _disposed = false;
 
   /// 감지된 관절 결과 스트림.
+  @override
   Stream<List<Pose>> get poseStream => _controller.stream;
 
   /// 카메라 프레임 1장을 분석한다.
   ///
   /// 직전 프레임 처리가 끝나지 않았다면 드랍한다 (백프레셔).
   /// 카메라 컨트롤러의 회전값을 [rotation]으로 전달해야 좌표가 정렬된다.
+  @override
   Future<void> processFrame(
     CameraImage image, {
     required InputImageRotation rotation,
@@ -74,7 +79,7 @@ class PoseService {
     // iOS BGRA는 single-plane, Android NV21은 multi-plane → 결합.
     final Uint8List bytes;
     final int bytesPerRow;
-    if (Platform.isIOS) {
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
       bytes = image.planes.first.bytes;
       bytesPerRow = image.planes.first.bytesPerRow;
     } else {
@@ -102,6 +107,7 @@ class PoseService {
     return out;
   }
 
+  @override
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;

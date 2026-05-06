@@ -1,10 +1,13 @@
 import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
+import '../../../services/mock_pose_service.dart';
 import '../../../services/permission_service.dart';
 import '../../../services/pose_service.dart';
+import '../../../services/pose_source.dart';
 import '../../../services/tts_service.dart';
 import '../data/workout_model.dart';
 import '../domain/pose_analyzer.dart';
@@ -13,6 +16,9 @@ import 'skeleton_painter.dart';
 import 'workout_report_screen.dart';
 
 /// 카메라 + 포즈 + 세션 통합 분석 화면.
+///
+/// 웹(kIsWeb)에서는 카메라 단계를 모두 건너뛰고 MockPoseService에서
+/// 무릎 각도가 진동하는 가짜 시계열을 흘려서 카운트/세션을 그대로 동작시킨다.
 class LiveAnalysisScreen extends StatefulWidget {
   const LiveAnalysisScreen({
     super.key,
@@ -32,7 +38,7 @@ class LiveAnalysisScreen extends StatefulWidget {
 class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
   CameraController? _camera;
   late CameraLensDirection _lens;
-  late final PoseService _poseService;
+  late final PoseSource _poseSource;
   late final TtsService _tts;
   late final PoseAnalyzer _analyzer;
   late final WorkoutSession _session;
@@ -46,13 +52,15 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
   @override
   void initState() {
     super.initState();
-    SystemChrome.setPreferredOrientations(
-        const [DeviceOrientation.portraitUp]);
+    if (!kIsWeb) {
+      SystemChrome.setPreferredOrientations(
+          const [DeviceOrientation.portraitUp]);
+    }
     _lens = widget.initialLens;
-    _poseService = PoseService();
+    _poseSource = createPoseSource(mockMode: MockMode.squat);
     _tts = TtsService();
     _analyzer = PoseAnalyzer(
-      poseService: _poseService,
+      poseSource: _poseSource,
       tts: _tts,
       exercise: widget.config.exercise,
     );
@@ -70,10 +78,19 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
     _session.states.listen(_onSessionState);
 
     _analyzer.start();
-    _bootstrap();
+    if (kIsWeb) {
+      _bootstrapWeb();
+    } else {
+      _bootstrapNative();
+    }
   }
 
-  Future<void> _bootstrap() async {
+  Future<void> _bootstrapWeb() async {
+    await _tts.init();
+    _session.start();
+  }
+
+  Future<void> _bootstrapNative() async {
     final outcome = await PermissionService.requestCamera();
     setState(() => _permissionOutcome = outcome);
     if (outcome != PermissionOutcome.granted) return;
@@ -125,7 +142,7 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
     final cam = _camera;
     if (cam == null) return;
     final rotation = _rotationFor(cam.description.sensorOrientation);
-    _poseService.processFrame(image, rotation: rotation);
+    _poseSource.processFrame(image, rotation: rotation);
   }
 
   void _onSessionState(SessionState s) {
@@ -156,12 +173,14 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
 
   @override
   void dispose() {
-    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    if (!kIsWeb) {
+      SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    }
     _camera?.stopImageStream();
     _camera?.dispose();
     _session.dispose();
     _analyzer.dispose();
-    _poseService.dispose();
+    _poseSource.dispose();
     _tts.dispose();
     super.dispose();
   }
@@ -177,7 +196,7 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
             style: const TextStyle(color: Colors.white)),
         iconTheme: const IconThemeData(color: Colors.white),
         actions: [
-          if (_camera != null)
+          if (!kIsWeb && _camera != null)
             IconButton(
               icon: const Icon(Icons.cameraswitch),
               tooltip: '카메라 전환',
@@ -191,11 +210,12 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
   }
 
   Widget _buildBody() {
-    if (_permissionOutcome != null &&
+    if (!kIsWeb &&
+        _permissionOutcome != null &&
         _permissionOutcome != PermissionOutcome.granted) {
       return _PermissionDeniedView(
         outcome: _permissionOutcome!,
-        onRetry: _bootstrap,
+        onRetry: _bootstrapNative,
       );
     }
     if (_error != null) {
@@ -208,25 +228,31 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
         ),
       );
     }
-    final cam = _camera;
-    if (cam == null || !cam.value.isInitialized) {
+    if (!kIsWeb &&
+        (_camera == null || !_camera!.value.isInitialized)) {
       return const Center(child: CircularProgressIndicator());
     }
 
-    final imgSize = Size(
-      cam.value.previewSize?.height ?? 720,
-      cam.value.previewSize?.width ?? 1280,
-    );
+    final imgSize = kIsWeb
+        ? MockPoseService.imageSize
+        : Size(
+            _camera!.value.previewSize?.height ?? 720,
+            _camera!.value.previewSize?.width ?? 1280,
+          );
+
+    final preview = kIsWeb
+        ? const _MockBackground()
+        : CameraPreview(_camera!);
 
     return Stack(
       fit: StackFit.expand,
       children: [
-        CameraPreview(cam),
+        preview,
         CustomPaint(
           painter: SkeletonPainter(
             pose: _latest?.pose,
             imageSize: imgSize,
-            mirror: _lens == CameraLensDirection.front,
+            mirror: !kIsWeb && _lens == CameraLensDirection.front,
           ),
         ),
         Positioned(
@@ -254,6 +280,33 @@ class _LiveAnalysisScreenState extends State<LiveAnalysisScreen> {
       case ExerciseType.deadlift:
         return '데드리프트';
     }
+  }
+}
+
+class _MockBackground extends StatelessWidget {
+  const _MockBackground();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: const Color(0xFF1A1A1A),
+      child: const Align(
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: EdgeInsets.only(top: 100),
+          child: Column(
+            children: [
+              Icon(Icons.web_stories, size: 56, color: Colors.white24),
+              SizedBox(height: 8),
+              Text('웹 데모 모드',
+                  style: TextStyle(color: Colors.white54, fontSize: 16)),
+              Text('가짜 포즈 데이터로 흐름 검증',
+                  style: TextStyle(color: Colors.white38, fontSize: 12)),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
 

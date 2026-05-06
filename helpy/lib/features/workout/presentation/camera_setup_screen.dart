@@ -1,12 +1,15 @@
 import 'dart:async';
 
 import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
+import '../../../services/mock_pose_service.dart';
 import '../../../services/permission_service.dart';
 import '../../../services/pose_service.dart';
+import '../../../services/pose_source.dart';
 import '../../../services/tts_service.dart';
 import '../data/workout_model.dart';
 import 'live_analysis_screen.dart';
@@ -14,8 +17,8 @@ import 'skeleton_painter.dart';
 
 /// 분석 시작 전 — 권한 → 전신 감지 가이드 → 거리 안내 → 자동 카운트다운.
 ///
-/// 조건이 [_holdFrames]프레임 연속 만족하면 3·2·1 카운트다운 후
-/// [LiveAnalysisScreen]으로 자동 이동. 하단 "건너뛰기"로 강제 시작 가능.
+/// 웹(kIsWeb)에서는 카메라/권한 단계를 모두 건너뛰고
+/// MockPoseService가 즉시 안정 자세를 emit해 가이드를 통과한다.
 class CameraSetupScreen extends StatefulWidget {
   const CameraSetupScreen({
     super.key,
@@ -37,7 +40,7 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
 
   CameraController? _camera;
   CameraLensDirection _lens = CameraLensDirection.back;
-  late final PoseService _poseService;
+  late final PoseSource _poseSource;
   late final TtsService _tts;
 
   Pose? _latestPose;
@@ -51,15 +54,27 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
   @override
   void initState() {
     super.initState();
-    SystemChrome.setPreferredOrientations(
-        const [DeviceOrientation.portraitUp]);
-    _poseService = PoseService();
+    if (!kIsWeb) {
+      SystemChrome.setPreferredOrientations(
+          const [DeviceOrientation.portraitUp]);
+    }
+    _poseSource = createPoseSource(mockMode: MockMode.stable);
     _tts = TtsService();
-    _poseService.poseStream.listen(_onPoses);
-    _bootstrap();
+    _poseSource.poseStream.listen(_onPoses);
+    if (kIsWeb) {
+      _bootstrapWeb();
+    } else {
+      _bootstrapNative();
+    }
   }
 
-  Future<void> _bootstrap() async {
+  Future<void> _bootstrapWeb() async {
+    await _tts.init();
+    if (!mounted) return;
+    setState(() => _guide = '웹 데모 모드 — 자동으로 시작합니다');
+  }
+
+  Future<void> _bootstrapNative() async {
     final outcome = await PermissionService.requestCamera();
     setState(() => _permissionOutcome = outcome);
     if (outcome != PermissionOutcome.granted) return;
@@ -85,7 +100,7 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
       await controller.initialize();
       await _tts.init();
       await controller.startImageStream((img) {
-        _poseService.processFrame(
+        _poseSource.processFrame(
           img,
           rotation: _rotationFor(controller.description.sensorOrientation),
         );
@@ -156,9 +171,9 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
       }
     }
 
-    final cam = _camera;
-    if (cam == null) return;
-    final imgHeight = cam.value.previewSize?.width ?? 1280;
+    final imgHeight = kIsWeb
+        ? MockPoseService.imageSize.height
+        : (_camera?.value.previewSize?.width ?? 1280);
     final ys = lm.values.map((e) => e.y).toList();
     final bodyHeight = ys.reduce((a, b) => a > b ? a : b) -
         ys.reduce((a, b) => a < b ? a : b);
@@ -220,11 +235,13 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
 
   @override
   void dispose() {
-    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    if (!kIsWeb) {
+      SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    }
     _countdownTimer?.cancel();
     _camera?.stopImageStream();
     _camera?.dispose();
-    _poseService.dispose();
+    _poseSource.dispose();
     _tts.dispose();
     super.dispose();
   }
@@ -240,7 +257,7 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
             style: TextStyle(color: Colors.white)),
         iconTheme: const IconThemeData(color: Colors.white),
         actions: [
-          if (_camera != null)
+          if (!kIsWeb && _camera != null)
             IconButton(
               icon: const Icon(Icons.cameraswitch),
               tooltip: '카메라 전환',
@@ -254,34 +271,41 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
   }
 
   Widget _buildBody() {
-    if (_permissionOutcome != null &&
+    if (!kIsWeb &&
+        _permissionOutcome != null &&
         _permissionOutcome != PermissionOutcome.granted) {
       return _PermissionDeniedView(
         outcome: _permissionOutcome!,
-        onRetry: _bootstrap,
+        onRetry: _bootstrapNative,
       );
     }
 
-    final cam = _camera;
-    if (cam == null || !cam.value.isInitialized) {
-      return Center(
-        child: Text(_guide,
-            style: const TextStyle(color: Colors.white, fontSize: 16)),
-      );
-    }
-    final imgSize = Size(
-      cam.value.previewSize?.height ?? 720,
-      cam.value.previewSize?.width ?? 1280,
-    );
+    final imgSize = kIsWeb
+        ? MockPoseService.imageSize
+        : Size(
+            _camera?.value.previewSize?.height ?? 720,
+            _camera?.value.previewSize?.width ?? 1280,
+          );
+
+    final preview = kIsWeb
+        ? const _MockBackground()
+        : (_camera == null || !_camera!.value.isInitialized
+            ? Center(
+                child: Text(_guide,
+                    style: const TextStyle(
+                        color: Colors.white, fontSize: 16)),
+              )
+            : CameraPreview(_camera!));
+
     return Stack(
       fit: StackFit.expand,
       children: [
-        CameraPreview(cam),
+        preview,
         CustomPaint(
           painter: SkeletonPainter(
             pose: _latestPose,
             imageSize: imgSize,
-            mirror: _lens == CameraLensDirection.front,
+            mirror: !kIsWeb && _lens == CameraLensDirection.front,
           ),
         ),
         if (_countdown != null)
@@ -336,6 +360,35 @@ class _CameraSetupScreenState extends State<CameraSetupScreen> {
           ),
         ],
       ],
+    );
+  }
+}
+
+class _MockBackground extends StatelessWidget {
+  const _MockBackground();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: const Color(0xFF1A1A1A),
+      child: const Align(
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: EdgeInsets.only(top: 100),
+          child: Column(
+            children: [
+              Icon(Icons.web_stories, size: 56, color: Colors.white24),
+              SizedBox(height: 8),
+              Text('웹 데모 모드',
+                  style:
+                      TextStyle(color: Colors.white54, fontSize: 16)),
+              Text('가짜 포즈 데이터로 흐름 검증',
+                  style:
+                      TextStyle(color: Colors.white38, fontSize: 12)),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

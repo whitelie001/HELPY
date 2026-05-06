@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
 import '../../../core/utils/angle_calculator.dart';
-import '../../../services/pose_service.dart';
+import '../../../services/pose_source.dart';
 import '../../../services/tts_service.dart';
 import 'rep_counter.dart';
 
@@ -45,15 +45,15 @@ double _bottomAngleFor(ExerciseType e) {
 /// 포즈 스트림 + 각도 + 횟수 + TTS + 정확도 집계 코디네이터.
 class PoseAnalyzer {
   PoseAnalyzer({
-    required PoseService poseService,
+    required PoseSource poseSource,
     required TtsService tts,
     required this.exercise,
-  })  : _poseService = poseService,
+  })  : _poseSource = poseSource,
         _tts = tts,
         _counter = _counterFor(exercise),
         _bottomAngle = _bottomAngleFor(exercise);
 
-  final PoseService _poseService;
+  final PoseSource _poseSource;
   final TtsService _tts;
   final ExerciseType exercise;
   final RepCounter _counter;
@@ -72,7 +72,7 @@ class PoseAnalyzer {
   int get totalAttempts => _counter.totalAttempts;
 
   void start() {
-    _sub ??= _poseService.poseStream.listen(_onPoses);
+    _sub ??= _poseSource.poseStream.listen(_onPoses);
   }
 
   Future<void> stop() async {
